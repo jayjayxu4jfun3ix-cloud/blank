@@ -1,0 +1,64 @@
+name: Build blank APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate project
+        run: |
+          set -euo pipefail
+          if [[ -f blank.zip ]]; then
+            unzip -q blank.zip -d "$RUNNER_TEMP/src"
+            root="$RUNNER_TEMP/src/blank"
+          elif [[ -f blank/settings.gradle ]]; then
+            root="$GITHUB_WORKSPACE/blank"
+          else
+            root="$GITHUB_WORKSPACE"
+          fi
+          test -f "$root/app/build.gradle"
+          echo "BLANK_ROOT=$root" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Check controls
+        run: |
+          cd "$BLANK_ROOT"
+          bash tests/run.sh
+      - name: Install Android tools
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
+      - name: Build and verify APK
+        run: |
+          set -euo pipefail
+          cd "$BLANK_ROOT"
+          gradle --no-daemon :app:blankApk
+          apk="$BLANK_ROOT/build/outputs/blank.apk"
+          test -s "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='com.google.blank'" "$RUNNER_TEMP/badging.txt"
+          grep -F "launchable-activity: name='com.google.blank.MainActivity'" "$RUNNER_TEMP/badging.txt"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/entries.txt"
+          grep -Fx 'lib/arm64-v8a/libblank.so' "$RUNNER_TEMP/entries.txt"
+          grep -Fx 'lib/x86_64/libblank.so' "$RUNNER_TEMP/entries.txt"
+          cp "$apk" "$GITHUB_WORKSPACE/blank.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blank-apk
+          path: blank.apk
+          if-no-files-found: error
