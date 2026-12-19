@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      apk_name:
+        description: 'Имя файла внутри ZIP, например Моя сборка'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -63,9 +68,21 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
           cp "$apk" "$GITHUB_WORKSPACE/$APK_NAME"
 
-      - name: Upload APK
+      - name: Name APK
+        env:
+          CUSTOM_NAME: ${{ inputs.apk_name }}
+        run: |
+          name="${CUSTOM_NAME:-$APK_NAME}"
+          while [[ "${name,,}" == *.apk ]]; do name="${name%.*}"; done
+          valid='^[[:alnum:]_-][[:alnum:]_. -]{0,79}$'
+          [[ "$name" =~ $valid ]] || { echo "::error::Invalid APK name"; exit 1; }
+          mkdir ready
+          mv "$APK_NAME" "ready/$name.apk"
+
+      - name: Upload ZIP
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ env.APK_NAME }}
-          archive: false
+          name: blank_v1.0.${{ github.run_number }}
+          path: ready/*.apk
+          archive: true
           if-no-files-found: error
