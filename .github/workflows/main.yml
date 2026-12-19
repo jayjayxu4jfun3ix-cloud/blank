@@ -46,6 +46,11 @@ jobs:
         with:
           java-version: '17'
           distribution: temurin
+          cache: gradle
+          cache-dependency-path: |
+            source/**/*.gradle
+            source/**/gradle.properties
+            source/**/gradlew
 
       - name: Install Android SDK, NDK and CMake
         shell: bash
@@ -63,7 +68,18 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          set -o pipefail
+          mirror="https://maven-central.storage-download.googleapis.com/maven2/"
+          if ! grep -Fq "$mirror" settings.gradle; then
+            sed -i "s|mavenCentral()|maven { url = '$mirror' }; mavenCentral()|g" settings.gradle
+          fi
+          log="$RUNNER_TEMP/blank-gradle.log"
+          if ! ./gradlew assembleDebug --no-daemon --console=plain 2>&1 | tee "$log"; then
+            grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$log" || exit 1
+            echo "::warning::HTTP 429. Retrying once in 90 seconds."
+            sleep 90
+            ./gradlew assembleDebug --no-daemon --console=plain
+          fi
           apk="app/build/outputs/apk/debug/app-debug.apk"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
           cp "$apk" "$GITHUB_WORKSPACE/$APK_NAME"
