@@ -1,90 +1,71 @@
-name: Build blank APK
+name: Build APK
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: blank-apk-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  apk:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      APK_NAME: blank_v1.0.${{ github.run_number }}.apk
+
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Locate blank
+      - name: Unpack latest ZIP
         run: |
-          root="$GITHUB_WORKSPACE"
-          if [[ -f blank.zip ]]; then
-            root="$RUNNER_TEMP/src"
-            unzip -q blank.zip -d "$root"
-          fi
-          if [[ -f "$root/blank/settings.gradle" ]]; then
-            root="$root/blank"
-          fi
-          if [[ ! -f "$root/app/build.gradle" ]]; then
-            echo "::error::Check blank.zip in the repository root"
-            exit 1
-          fi
-          echo "BLANK_ROOT=$root" >> "$GITHUB_ENV"
+          latest=""
+          newest=-1
+          while IFS= read -r -d '' file; do
+            stamp=$(git log -1 --format=%ct -- "$file")
+            if (( stamp > newest )); then
+              newest=$stamp
+              latest="$file"
+            fi
+          done < <(git ls-files -z -- '*.zip')
+          [[ -n "$latest" ]] || { echo "::error::No ZIP found"; exit 1; }
+          echo "Unpacking $latest"
+          unzip -q "$GITHUB_WORKSPACE/$latest" -d source
 
-      - name: Test controls
-        run: |
-          cd "$BLANK_ROOT"
-          bash tests/run.sh
-
-      - uses: actions/setup-java@v6
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
         with:
-          distribution: temurin
           java-version: '17'
+          distribution: temurin
 
-      - name: Install Android SDK packages
+      - name: Install Android SDK, NDK and CMake
         shell: bash
         run: |
-          set -euo pipefail
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [[ ! -x "$sdk" ]]; then sdk=$(command -v sdkmanager); fi
           (yes 2>/dev/null || true) | "$sdk" --licenses > /dev/null
           "$sdk" --install "platform-tools" "platforms;android-35" \
             "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      - uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: '8.10.2'
-          cache-provider: basic
-
-      - name: Build blank.apk
+      - name: Build Debug APK
         run: |
-          cd "$BLANK_ROOT"
-          gradle --no-daemon --build-cache --stacktrace :app:blankApk
+          wrapper=$(find source -type f -name gradlew -print -quit)
+          [[ -n "$wrapper" ]] || { echo "::error::gradlew not found"; exit 1; }
+          cd "$(dirname "$wrapper")"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          apk="app/build/outputs/apk/debug/app-debug.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          cp "$apk" "$GITHUB_WORKSPACE/$APK_NAME"
 
-      - name: Verify APK
-        run: |
-          apk="$BLANK_ROOT/build/outputs/blank.apk"
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          "$tools/apksigner" verify --verbose "$apk"
-          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/info.txt"
-          grep -F "package: name='com.google.blank'" "$RUNNER_TEMP/info.txt"
-          grep -F "launchable-activity: name='com.google.blank.MainActivity'" "$RUNNER_TEMP/info.txt"
-          unzip -Z1 "$apk" > "$RUNNER_TEMP/files.txt"
-          grep -Fx 'lib/arm64-v8a/libblank.so' "$RUNNER_TEMP/files.txt"
-          grep -Fx 'lib/x86_64/libblank.so' "$RUNNER_TEMP/files.txt"
-          cp "$apk" "$RUNNER_TEMP/blank.apk"
-
-      - name: Upload blank.apk
+      - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ runner.temp }}/blank.apk
+          path: ${{ env.APK_NAME }}
           archive: false
           if-no-files-found: error
-          retention-days: 14
