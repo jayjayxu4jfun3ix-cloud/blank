@@ -8,57 +8,83 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: blank-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   apk:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - name: Locate project
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Locate blank
         run: |
-          set -euo pipefail
+          root="$GITHUB_WORKSPACE"
           if [[ -f blank.zip ]]; then
-            unzip -q blank.zip -d "$RUNNER_TEMP/src"
-            root="$RUNNER_TEMP/src/blank"
-          elif [[ -f blank/settings.gradle ]]; then
-            root="$GITHUB_WORKSPACE/blank"
-          else
-            root="$GITHUB_WORKSPACE"
+            root="$RUNNER_TEMP/src"
+            unzip -q blank.zip -d "$root"
           fi
-          test -f "$root/app/build.gradle"
+          if [[ -f "$root/blank/settings.gradle" ]]; then
+            root="$root/blank"
+          fi
+          if [[ ! -f "$root/app/build.gradle" ]]; then
+            echo "::error::Check blank.zip in the repository root"
+            exit 1
+          fi
           echo "BLANK_ROOT=$root" >> "$GITHUB_ENV"
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
-      - name: Check controls
+
+      - name: Test controls
         run: |
           cd "$BLANK_ROOT"
           bash tests/run.sh
-      - name: Install Android tools
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
-      - name: Build and verify APK
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK packages
+        shell: bash
         run: |
           set -euo pipefail
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdk" ]]; then sdk=$(command -v sdkmanager); fi
+          (yes 2>/dev/null || true) | "$sdk" --licenses > /dev/null
+          "$sdk" --install "platform-tools" "platforms;android-35" \
+            "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.10.2'
+          cache-provider: basic
+
+      - name: Build blank.apk
+        run: |
           cd "$BLANK_ROOT"
-          gradle --no-daemon :app:blankApk
+          gradle --no-daemon --build-cache --stacktrace :app:blankApk
+
+      - name: Verify APK
+        run: |
           apk="$BLANK_ROOT/build/outputs/blank.apk"
-          test -s "$apk"
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify --verbose "$apk"
-          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
-          grep -F "package: name='com.google.blank'" "$RUNNER_TEMP/badging.txt"
-          grep -F "launchable-activity: name='com.google.blank.MainActivity'" "$RUNNER_TEMP/badging.txt"
-          unzip -Z1 "$apk" > "$RUNNER_TEMP/entries.txt"
-          grep -Fx 'lib/arm64-v8a/libblank.so' "$RUNNER_TEMP/entries.txt"
-          grep -Fx 'lib/x86_64/libblank.so' "$RUNNER_TEMP/entries.txt"
-          cp "$apk" "$GITHUB_WORKSPACE/blank.apk"
-      - uses: actions/upload-artifact@v4
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/info.txt"
+          grep -F "package: name='com.google.blank'" "$RUNNER_TEMP/info.txt"
+          grep -F "launchable-activity: name='com.google.blank.MainActivity'" "$RUNNER_TEMP/info.txt"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/files.txt"
+          grep -Fx 'lib/arm64-v8a/libblank.so' "$RUNNER_TEMP/files.txt"
+          grep -Fx 'lib/x86_64/libblank.so' "$RUNNER_TEMP/files.txt"
+          cp "$apk" "$RUNNER_TEMP/blank.apk"
+
+      - name: Upload blank.apk
+        uses: actions/upload-artifact@v7
         with:
-          name: blank-apk
-          path: blank.apk
+          path: ${{ runner.temp }}/blank.apk
+          archive: false
           if-no-files-found: error
+          retention-days: 14
